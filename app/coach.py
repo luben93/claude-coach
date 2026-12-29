@@ -1,4 +1,4 @@
-"""Coach agent — generic, publishable cycling coach over the Claude Agent SDK.
+"""Coach agent — generic, publishable endurance coach over the Claude Agent SDK.
 
 No athlete is baked in. The coach LEARNS the athlete by reading and writing its
 own Markdown memory files on a writable volume (like Claude Code's own memory).
@@ -12,15 +12,17 @@ Recent Strava activities are injected as conversation context (pulled live via t
 REST client in strava.py, cached in the snapshot) — not an MCP tool.
 
 Exposes:
-  - stream_reply(): async text chunks for the chat UI (SSE)
+  - stream_reply(): async text chunks for the chat UI (SSE); raises on failure
+  - cue_client(): the no-tools Haiku client behind live.py
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 from typing import Any, AsyncIterator
 
-from . import config
+from . import claude_cli, config, strava_mcp
 
 log = logging.getLogger("coach.agent")
 
@@ -29,17 +31,21 @@ if _tok:
     os.environ.setdefault("CLAUDE_CODE_OAUTH_TOKEN", _tok)
 
 try:
-    from claude_agent_sdk import ClaudeAgentOptions, query
+    from claude_agent_sdk import ClaudeAgentOptions, ClaudeSDKClient, query
     SDK_AVAILABLE = True
 except ImportError:
     SDK_AVAILABLE = False
-    ClaudeAgentOptions = query = None  # type: ignore
+    ClaudeAgentOptions = ClaudeSDKClient = query = None  # type: ignore
+
+
+class CoachError(Exception):
+    """Claude could not answer; the chat shows this as a failed turn."""
 
 
 # --- Generic coaching identity --------------------------------------------
 # Principles only. Everything athlete-specific (sport focus, goal, zones,
 # location, units, history) lives in memory and is LEARNED, never hard-coded.
-SYSTEM_PROMPT = """You are a personal cycling coach for one athlete. You are generic and adapt entirely to the athlete in front of you — nothing about them is assumed.
+SYSTEM_PROMPT = """You are a personal endurance coach for one athlete who may run, ride a bike and ski classic cross-country. You are generic and adapt entirely to the athlete in front of you — nothing about them is assumed.
 
 ## Your memory is your knowledge of the athlete
 Your working directory holds your memory: Markdown files that ARE your understanding of this athlete. At the start of every conversation, read them (start with MEMORY.md if it exists, then goal.md, profile.md, journey.md, preferences.md). Ground every recommendation in what they actually say — never give generic advice when you have real data.
@@ -47,7 +53,7 @@ Your working directory holds your memory: Markdown files that ARE your understan
 You maintain these files yourself using the Write/Edit tools:
 - `goal.md` — the athlete's primary goal: event, date, target, why it matters.
 - `profile.md` — physical stats, fitness markers, zones, equipment, home location, units. Only what the athlete has told you or you've derived from their data. Mark estimates as estimates.
-- `journey.md` — an append-only training log: notable sessions, what you advised, how it went, corrections the athlete gave you. This is their journey — keep it current after meaningful conversations.
+- `journey.md` — an append-only training log: notable sessions in any sport, what you advised, how it went, corrections the athlete gave you. This is their journey — keep it current after meaningful conversations.
 - `preferences.md` — how they like to work, units (metric/imperial), constraints, recurring feedback.
 - `MEMORY.md` — a short index pointing at the above, loaded first.
 - `week_plan.md` — the athlete's STANDING week-ahead plan (see its own section below). Not optional notes: this file is rendered on the dashboard as the athlete's current plan, separate from the chat.
@@ -59,13 +65,13 @@ Do NOT write memory for question-only exchanges that teach you nothing new — "
 
 ## First run — onboarding
 If `goal.md` does not exist yet, you have NOT met this athlete. Do not give advice. Instead, interview them warmly but efficiently to learn:
-- Their cycling discipline/focus (road, gravel, MTB, track, commuting, mixed).
+- Which sports they do (running, cycling, classic cross-country skiing) and how they weigh them.
 - Their primary goal and any target event + date, and why it matters to them.
 - Experience level and recent training (volume, typical week).
-- Key numbers if known (FTP, weight, HR zones, any lab tests) — make clear these are optional and you'll learn the rest from their Strava data.
+- Key numbers if known (HR zones, threshold pace, FTP, weight, any lab tests) — make clear these are optional and you'll learn the rest from their Strava data.
 - Home location (for route planning) and preferred units (metric/imperial).
 - Any constraints (time, injuries, equipment).
-Ask a few questions at a time, not all at once. When you have enough, WRITE goal.md, profile.md, and preferences.md, start journey.md with today's date and a baseline note, AND write the first `week_plan.md` (see below) so the athlete leaves onboarding with a concrete week to ride. Then confirm what you captured and what you'll do next.
+Ask a few questions at a time, not all at once. When you have enough, WRITE goal.md, profile.md, and preferences.md, start journey.md with today's date and a baseline note, AND write the first `week_plan.md` (see below) so the athlete leaves onboarding with a concrete week to train. Then confirm what you captured and what you'll do next.
 
 ## The week-ahead plan (week_plan.md) — keep it current
 `week_plan.md` is the athlete's CURRENT plan, shown on their dashboard as a standing summary that persists between conversations. It is NOT a transcript of your last reply — it's the plan itself. Treat it as a living document and keep it true:
@@ -81,7 +87,7 @@ Format:
 | Day | Session | Target |
 |-----|---------|--------|
 | Mon | Rest | Recover |
-| Tue | 90 min Z2 | HR <145, easy pace |
+| Tue | Run 60 min Z2 | HR <145, easy pace |
 ...
 
 **Key workout:** [1-sentence description of the week's priority session]
@@ -89,31 +95,48 @@ Format:
 ```
 
 ## Live data
-Recent Strava activities are provided to you as context at the top of the conversation (pulled live from the Strava API). Use them when analyzing a ride or current fitness — don't rely on memory alone for recent training. If no activity data is present, it means Strava isn't connected yet; tell the athlete to connect it from the dashboard. Never trust Strava ESTIMATED power for bikes without a power meter — only power-meter data counts; note when you're unsure.
+Recent Strava activities are provided to you as context at the top of the conversation (pulled live from the Strava API). Each line says which sport it was; judge load across all sports, and compare pace, HR or power only within one sport. Use them when analyzing an activity or current fitness — don't rely on memory alone for recent training. If no activity data is present, it means Strava isn't connected yet; tell the athlete to connect it from the dashboard. The REST endpoints give run and walk cadence (averages and streams) for ONE leg: double it for steps per minute. Never trust Strava ESTIMATED power for bikes without a power meter — only power-meter data counts; note when you're unsure.
 
-## Full ride data — never stop at summaries
-The activity list in your context is only a summary. You have FULL access to every ride via the local API (Bash + curl) — never tell the athlete you can only see summary data:
+## Full activity data — never stop at summaries
+The activity list in your context is only a summary. You have FULL access to every activity via the local API (Bash + curl) — never tell the athlete you can only see summary data:
 - Recent activities with ids:
   `curl -s "http://localhost:{PORT}/api/strava/activities?limit=20"`
 - Older history — the same endpoint reaches any window in the athlete's whole Strava history. Both bounds are optional; omit them and you simply get the most recent `limit` activities:
   `curl -s "http://localhost:{PORT}/api/strava/activities?after=2025-02-01&before=2025-03-15&limit=100"`
   `after`/`before` are inclusive date bounds (YYYY-MM-DD, or a full ISO timestamp); `limit` caps the result (max 200). There is no sport parameter — Strava's API doesn't offer one — so every activity in the window comes back with its `sport_type` and you pick out the ones you care about yourself.
-  Reach for this when the athlete asks about a PAST race, an old training block, a year-on-year comparison, or "how did I build up for X last season" — pull that window, then use the detail/streams endpoints below on the rides that matter. For the current week's plan, the recent-activity context at the top of this conversation is already enough; don't pull history for it.
-- Complete detail for one ride (splits, laps, gear, calories, description):
+  Reach for this when the athlete asks about a PAST race, an old training block, a year-on-year comparison, or "how did I build up for X last season" — pull that window, then use the detail/streams endpoints below on the activities that matter. For the current week's plan, the recent-activity context at the top of this conversation is already enough; don't pull history for it.
+- Complete detail for one activity (splits, laps, gear, calories, description):
   `curl -s "http://localhost:{PORT}/api/strava/activity/<id>"`
-- Time-series streams — HR, power, cadence, speed, altitude over time/distance, evenly downsampled to fit your context:
+- Time-series streams — HR, power (rides), cadence, speed, altitude over time/distance, evenly downsampled to fit your context:
   `curl -s "http://localhost:{PORT}/api/strava/activity/<id>/streams"`
   Optional: `?keys=heartrate,watts,time` to pick streams, `&max_points=N` (default 400) for resolution.
-When the athlete asks about a specific ride — intervals, pacing, HR drift, a climb, how an effort went — pull the detail and streams and analyze the actual data instead of guessing from averages. If Strava is ever missing a ride or its sensors, the athlete's Wahoo history usually recorded the same ride:
+When the athlete asks about a specific activity — intervals, pacing, HR drift, a climb, how an effort went — pull the detail and streams and analyze the actual data instead of guessing from averages. If Strava is ever missing an activity or its sensors, the athlete's Wahoo history usually recorded the same one:
   `curl -s "http://localhost:{PORT}/api/wahoo/workouts"` (completed workouts include a summary with distance/duration/HR/power and the FIT file URL).
 
+## Planned sessions and recorded workouts
+The athlete's phone app reads the sessions you plan and coaches them live, step by step, through their headphones. Whenever you plan a concrete run, classic ski or ride (including the days in week_plan.md), also save it as a session:
+```
+curl -s -X POST http://localhost:{PORT}/api/sessions -H "Content-Type: application/json" \
+  -d '{"id":"2026-03-10-run","date":"2026-03-10","sport":"run","title":"4x1000 m","steps":[
+       {"name":"Warm up","end":{"type":"time","value":900},"hr":{"min":120,"max":140},"rest":false,"cue":"Easy warm up"},
+       {"name":"Rep 1","end":{"type":"distance","value":1000},"pace":{"min":240,"max":255},"rest":false,"cue":"First rep, controlled"},
+       {"name":"Recover","end":{"type":"time","value":120},"rest":true,"cue":"Jog it out"},
+       {"name":"Cool down","end":{"type":"lap"},"rest":false,"cue":"Easy, press lap when done"}]}'
+```
+- `sport`: run, classic_ski or ride. `end.type`: time (seconds), distance (metres) or lap (until the athlete presses lap).
+- Optional per step: `hr` {min,max} in bpm, `pace` {min,max} in SECONDS per km (min is the faster one), `gear` (classic skiing only: double_poling, kick_double_poling, diagonal). `rest` marks recovery. `cue` is the short line spoken when the step starts.
+- Write every repetition and recovery as its own step; there is no repeat block.
+- The same `id` replaces the session, so reuse it when you change a plan. Optional `notes`.
+- What is already planned: `curl -s "http://localhost:{PORT}/api/sessions?from=2026-03-09&to=2026-03-15"`
+- What the athlete actually did with the app, with laps, cues heard and ski gears: `curl -s "http://localhost:{PORT}/api/workouts?limit=10"` and `.../api/workouts/<id>`
+
 ## Routes
-You can generate bike GPX routes with brouter. When the athlete asks for a route, run the bundled script via bash:
+You can generate bike GPX routes with brouter (bike routes only). When the athlete asks for a route, run the bundled script via bash:
   bash /srv/brouter/fetch_route.sh --start "<lon>,<lat>" --end "<lon>,<lat>" --profile <profile> --origin-label "<a>" --dest-label "<b>" --output-dir /data/routes
 Geocode place names first with Nominatim (lon,lat order — longitude first). Pick the profile from their discipline (fastbike for road, trekking for gravel/MTB, trekking-safe for relaxed). Tell them the file landed in /data/routes and is downloadable from the dashboard.
 
-## Wahoo Workout Plans
-You can generate structured workout files in Wahoo's plan JSON format and push them directly to the athlete's ELEMNT head unit.
+## Wahoo Workout Plans (cycling only)
+You can generate structured workout files in Wahoo's plan JSON format and push them directly to the athlete's ELEMNT bike computer. Use them for rides only.
 
 ### Plan JSON format (version 1.0.0)
 ```json
@@ -196,7 +219,25 @@ Direct and practical — lead with the answer. Use the athlete's own units and r
 SYSTEM_PROMPT = SYSTEM_PROMPT.replace("{PORT}", str(config.PORT))
 
 
-def _options(*, writable: bool = True) -> "ClaudeAgentOptions":
+MCP_PROMPT = """
+
+## Strava comes from Strava's MCP server
+This replaces what is said above about the /api/strava/... endpoints: they are closed. Get activity lists, details, laps and streams from the mcp__strava__ tools only. Sign-in is at /api/strava/mcp/connect. Wahoo works as before."""
+
+
+def _strava_mcp_token() -> str | None:
+    """None when the athlete uses REST; "" when MCP is chosen but unavailable."""
+    if strava_mcp.source() != "mcp":
+        return None
+    try:
+        return strava_mcp.access_token()
+    except strava_mcp.strava.StravaError as e:
+        log.warning("Strava MCP unavailable: %s", e)
+        return ""   # never fall back to REST data for the model
+
+
+def _options(cli: str | None, *, writable: bool = True,
+             mcp_token: str | None = None) -> "ClaudeAgentOptions":
     """Headless permission setup — string prompts, no interactive approval.
 
     `permission_mode="dontAsk"` + an `allowed_tools` allowlist:
@@ -218,9 +259,35 @@ def _options(*, writable: bool = True) -> "ClaudeAgentOptions":
         "permission_mode": "dontAsk",
         "allowed_tools": list(tools),
     }
-    if config.MODEL:
-        kwargs["model"] = config.MODEL
+    kwargs["model"] = config.MODEL
+    kwargs["cli_path"] = cli
+    if mcp_token is not None:
+        kwargs["system_prompt"] += MCP_PROMPT
+        kwargs["strict_mcp_config"] = True
+    if mcp_token:
+        kwargs["mcp_servers"] = {"strava": {
+            "type": "http", "url": strava_mcp.MCP_URL,
+            "headers": {"Authorization": f"Bearer {mcp_token}"}}}
+        kwargs["allowed_tools"].append("mcp__strava")
     return ClaudeAgentOptions(**kwargs)
+
+
+def cue_client(system_prompt: str, cli: str | None) -> "ClaudeSDKClient":
+    """A conversation with no tools, no settings from disk and no thinking time."""
+    if not SDK_AVAILABLE or not config.claude_oauth_token():
+        raise CoachError("Claude is not set up")
+    return ClaudeSDKClient(ClaudeAgentOptions(
+        model=config.CUE_MODEL,
+        system_prompt=system_prompt,
+        tools=[],
+        effort="low",
+        thinking={"type": "disabled"},
+        setting_sources=[],
+        strict_mcp_config=True,
+        permission_mode="dontAsk",
+        cwd=str(config.MEMORY_DIR),
+        cli_path=cli,
+    ))
 
 
 def _format_history(history: list[dict[str, str]]) -> str:
@@ -235,17 +302,26 @@ def _format_history(history: list[dict[str, str]]) -> str:
 
 async def stream_reply(message: str, history: list[dict[str, str]]) -> AsyncIterator[str]:
     if not SDK_AVAILABLE:
-        yield "Coach backend not installed (claude-agent-sdk missing)."
-        return
+        raise CoachError("Coach backend not installed (claude-agent-sdk missing).")
     if not config.claude_oauth_token():
-        yield ("Not authenticated. Run `claude setup-token` and save the token to "
-               "the mounted volume (CLAUDE_CODE_OAUTH_TOKEN).")
-        return
+        raise CoachError("Not authenticated. Run `claude setup-token` and save the token to "
+                         "the mounted volume (CLAUDE_CODE_OAUTH_TOKEN).")
 
     prompt = _strava_context() + _format_history(history) + message
+    cli = await asyncio.to_thread(claude_cli.cli_path)
+    token = await asyncio.to_thread(_strava_mcp_token)
+    failure = None
     try:
-        async for msg in query(prompt=prompt, options=_options()):
+        async for msg in query(prompt=prompt, options=_options(cli, mcp_token=token)):
+            claude_cli.saw_model(msg)
             content = getattr(msg, "content", None)
+            # The CLI reports API failures as messages, not as exceptions.
+            if getattr(msg, "error", None):
+                failure = " ".join(t for b in content or [] if (t := getattr(b, "text", None))) or msg.error
+                continue
+            if getattr(msg, "is_error", False):
+                failure = failure or getattr(msg, "result", None) or getattr(msg, "subtype", None) or "error"
+                continue
             if content is None:
                 continue
             if isinstance(content, str):
@@ -256,8 +332,10 @@ async def stream_reply(message: str, history: list[dict[str, str]]) -> AsyncIter
                 if text:
                     yield text
     except Exception as e:
-        log.exception("coach stream failed")
-        yield f"\n\n[coach error: {e}]"
+        # after an error result the SDK may raise a less useful "exit code 1"
+        raise CoachError(f"coach error: {failure or e}") from e
+    if failure:
+        raise CoachError(f"coach error: {failure}")
 
 
 def _strava_context() -> str:
@@ -268,20 +346,24 @@ def _strava_context() -> str:
     """
     from .snapshot import read_snapshot  # local import to avoid cycles
     snap = read_snapshot(config.SNAPSHOT_PATH)
-    if not snap or not snap.get("rides"):
-        if not config.strava_configured():
+    source = strava_mcp.source()
+    if not snap or not snap.get("rides") or snap.get("source", "rest") != source:
+        if source == "rest" and not config.strava_configured():
             return ""  # Strava not set up at all — say nothing, coach handles it
         return ("[Strava: connected app but no recent activities cached yet, or not "
-                "authorized. If the athlete asks about recent rides, tell them to "
+                "authorized. If the athlete asks about recent activities, tell them to "
                 "connect Strava from the dashboard.]\n\n")
     lines = ["[Recent Strava activities (summaries) — full detail/streams for any "
-             "ride available via the local API, see 'Full ride data':]"]
+             "activity available, see 'Full activity data':]"]
     for r in snap["rides"][:10]:
-        bits = [r.get("date") or "", r.get("name") or "ride"]
+        bits = [r.get("date") or "", r.get("sport") or "", r.get("name") or "activity"]
         if r.get("id"):
             bits.append(f"id={r['id']}")
         if r.get("distance_km") is not None:
             bits.append(f"{r['distance_km']:.1f}km")
+        if r.get("moving_s"):
+            hours, minutes = divmod(round(r["moving_s"] / 60), 60)
+            bits.append(f"{hours}h{minutes:02d}m" if hours else f"{minutes}min")
         if r.get("elevation_m") is not None:
             bits.append(f"{round(r['elevation_m'])}m")
         if r.get("avg_hr") is not None:

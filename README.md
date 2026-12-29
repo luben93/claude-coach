@@ -1,6 +1,7 @@
 # Cycling Coach — self-hosted, single athlete
 
-A LAN-only web app: a personal cycling coach that **learns you**, tracks your
+A LAN-only server and web app: a personal coach for running, cycling and classic
+cross-country skiing that **learns you**, tracks your
 training journey, pulls your live **Strava** data, maintains a **standing
 week-ahead plan** on the dashboard, pushes structured workouts to your **Wahoo**
 ELEMNT, and plans **bike routes** with brouter. Runs on the **Claude Agent SDK**
@@ -19,14 +20,14 @@ coach-app/
   web/        dashboard + chat + route builder (single static page)
   brouter/    bundled GPX routing script
   data/       (mounted) credentials, the coach's memory, snapshot, routes — persists
-  Dockerfile  Python + the claude CLI (CLI only for setup-token) + brouter deps
+  Dockerfile  Python + brouter deps (Claude Code installs itself on the volume)
   docker-compose.yml
 ```
 
 ## How it works
 
 - **First run** — memory is empty, so the coach doesn't know you. Open the chat
-  and it interviews you: your discipline, goal + target event, experience, key
+  and it interviews you: your sports, goal + target event, experience, key
   numbers (optional — it learns the rest from Strava), home location, units,
   constraints. When it has enough, it **writes its own memory** (`goal.md`,
   `profile.md`, `preferences.md`, starts `journey.md`) and starts coaching.
@@ -46,6 +47,51 @@ coach-app/
 - **Routes** — ask the coach in chat ("give me a quiet 2h ride from home"), or use
   the manual **Plan a route** panel. GPX files save to the volume and download
   from the dashboard.
+
+## Sessions, live cues and workouts (the phone app)
+The coach saves planned sessions, step by step, to `/api/sessions`. A phone app
+reads them, coaches them in your headphones and uploads what you did.
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /api/sessions?from=&to=`, `POST /api/sessions` | planned sessions; the same `id` replaces one |
+| `POST /api/live/cue` | a verdict and a lap in, one spoken line out; 204 if there is none within 5 s |
+| `PUT /api/workouts/{id}`, `PUT /api/workouts/{id}/recording` | upload (the phone makes the UUID, so retrying is safe) and the raw gzip recording |
+| `GET /api/workouts?limit=`, `GET /api/workouts/{id}` | uploaded workouts |
+
+Times are ISO 8601, distances metres, durations seconds, pace seconds per km,
+heart rate bpm. The exact shapes are in `app/models.py`.
+
+The phone decides by rules whether to keep going, ease off, push or move on; a
+warm Haiku session per workout only words that decision. Sessions and workouts
+are in `/data/coach.db`, recordings in `/data/workouts`.
+
+## Models and Claude Code updates
+The chat uses the `sonnet` alias and cues use `haiku`, never a version number;
+`COACH_MODEL` overrides the chat model. An alias means what the running Claude
+Code says it means, so `entrypoint.sh` installs Claude Code into
+`/data/claude-home` with the native installer and runs `claude update` at start
+and daily. If that install is missing or does not run (offline first start), the
+CLI bundled with the Agent SDK is used. `/api/health` reports
+`claude_code_version` and the `model` that answered last (null until one has).
+`COACH_CLAUDE_UPDATE=0` turns installing and updating off.
+
+## Strava: MCP (or REST)
+Strava's API Policy (3.5, 5.3) allows AI applications to use Strava data through
+its official MCP server (`https://mcp.strava.com/mcp`, needs a Strava
+subscription), not through the REST API. Sign in once at
+`/api/strava/mcp/connect` (or **Authorize Strava MCP** in the ⚙︎ menu): the
+server registers itself as an OAuth client and keeps its tokens in
+`/data/strava_mcp.json`. From then on the source is `mcp`: the sync, the
+dashboard, the coach's context and its chat tools all use it, and the REST
+activity endpoints answer 409. The page and `/api/health` (`strava_source`) show
+which source is in use.
+
+- The ⚙︎ menu, or `PUT /api/debug/strava/source` with `{"source":"rest"}` or
+  `"mcp"`, switches.
+- `GET /api/debug/strava/compare?limit=3` (both sign-ins needed) fetches the same
+  activities from both and reports differing and missing fields, lap counts,
+  streams and timing.
 
 ## One-time setup
 
@@ -103,10 +149,19 @@ once to authorize (or visit `/api/strava/connect` and `/api/wahoo/connect`).
 Tokens persist on the volume and refresh automatically.
 
 ## Verify
+To run the server on your own machine with the credentials in `.env`
+(`KEY=value` lines), bound to localhost with its own data volume:
+```
+bash scripts/local.sh start   # http://localhost:8080
+bash scripts/local.sh check   # real chat turn, cue latency, Strava comparison
+bash scripts/local.sh stop
+```
+
 End-to-end smoke test against the real image (also runs in CI on every push):
 ```
-bash scripts/smoke_test.sh          # builds the image, tests fault paths +
-                                    # chat stream resume/busy/restart recovery
+bash scripts/smoke_test.sh          # builds the image, tests fault paths,
+                                    # sessions/workouts/cues and chat stream
+                                    # resume/busy/restart recovery
 ```
 Quick manual check:
 ```

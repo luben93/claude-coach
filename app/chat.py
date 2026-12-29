@@ -191,10 +191,10 @@ async def _run_turn(turn: Turn, message: str, history: list[dict[str, str]]) -> 
         turn.status = "error"
         turn.error = "cancelled"
         raise
-    except Exception as e:  # stream_reply already catches most — belt & braces
+    except Exception as e:  # stream_reply raises on any failure
         turn.status = "error"
-        turn.error = str(e)
-        log.exception("chat turn %s failed", turn.id)
+        turn.error = str(e).replace("<", "‹")  # the page inserts this as HTML
+        log.error("chat turn %s failed: %s", turn.id, e, exc_info=True)
     finally:
         if not turn.discarded and turn.text:
             _load().append({"role": "assistant", "content": turn.text})

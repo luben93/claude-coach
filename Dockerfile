@@ -1,18 +1,13 @@
 # Cycling Coach — self-hosted, LAN-only, single athlete.
 #
-# Python runs the FastAPI server + Agent SDK. Node is here ONLY so you can run
-# `claude setup-token` inside the container to mint a subscription OAuth token
-# (the SDK itself is pure Python, and Strava/Wahoo are plain REST + OAuth clients,
-# so nothing else needs Node at runtime).
+# Python runs the FastAPI server + Agent SDK. Claude Code itself is not baked into
+# the image: entrypoint.sh installs it with the native installer into $HOME on the
+# data volume, where it can update itself (so the `sonnet`/`haiku` model aliases
+# stay current). The SDK's bundled CLI is the fallback. No Node needed.
 FROM python:3.12-slim
 
-# --- Node + Claude Code CLI (for `claude setup-token` only) ----------------
-# curl + bash stay in the image: the bundled brouter script uses them at runtime.
+# curl + bash: the Claude Code installer and the brouter script use them.
 RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates bash \
- && curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
- && apt-get install -y --no-install-recommends nodejs \
- && npm install -g @anthropic-ai/claude-code \
- && apt-get autoremove -y \
  && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /srv
@@ -35,7 +30,8 @@ ENV COACH_DATA_DIR=/data \
     COACH_MEMORY_DIR=/data/memory \
     BROUTER_SCRIPT=/srv/brouter/fetch_route.sh \
     COACH_HOST=0.0.0.0 \
-    COACH_PORT=8080
+    COACH_PORT=8080 \
+    PATH=/data/claude-home/.local/bin:$PATH
 
 # --- Run as a non-root user --------------------------------------------------
 # REQUIRED, not just hygiene: the Claude CLI refuses to operate without

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import time
 import urllib.parse
 import urllib.request
@@ -28,7 +29,7 @@ log = logging.getLogger("coach.strava")
 
 AUTH_URL = "https://www.strava.com/oauth/authorize"
 TOKEN_URL = "https://www.strava.com/oauth/token"
-API_BASE = "https://www.strava.com/api/v3"
+API_BASE = os.environ.get("STRAVA_API_URL", "https://www.strava.com/api/v3")  # test hook
 SCOPE = "read,activity:read_all,profile:read_all"
 
 TOKENS_PATH = config.DATA_DIR / "strava_tokens.json"
