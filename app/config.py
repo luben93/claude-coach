@@ -97,4 +97,7 @@ def is_onboarded() -> bool:
 HOST = os.environ.get("COACH_HOST", "0.0.0.0")
 PORT = int(os.environ.get("COACH_PORT", "8080"))
 SYNC_INTERVAL = int(os.environ.get("COACH_SYNC_INTERVAL", str(60 * 60)))
-MODEL = os.environ.get("COACH_MODEL", "")
+# Aliases, never version numbers: the self-updating Claude Code resolves them to
+# the current models. COACH_MODEL overrides the chat model only.
+MODEL = os.environ.get("COACH_MODEL") or "sonnet"
+CUE_MODEL = "haiku"

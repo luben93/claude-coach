@@ -177,7 +177,7 @@
     <h1>Cycling Coach</h1>
     <span class="badge" id="goal-badge"></span>
     <span class="spacer"></span>
-    <span class="sync" id="sync">syncing…</span>
+    <span class="date" id="strava-src"></span> <span class="sync" id="sync">syncing…</span>
     <button class="menu-btn" id="menu-btn" aria-expanded="false">⚙︎ Actions</button>
   </header>
 
@@ -187,6 +187,8 @@
     <div class="row">
       <button class="abtn" id="m-sync">Sync Strava now</button>
       <a class="abtn" id="m-strava" href="/api/strava/connect">Authorize Strava</a>
+      <a class="abtn" id="m-strava-mcp" href="/api/strava/mcp/connect">Authorize Strava MCP</a>
+      <button class="abtn" id="m-source">Strava source</button>
       <a class="abtn" id="m-wahoo" href="/api/wahoo/connect">Authorize Wahoo</a>
     </div>
     <div class="row">
@@ -203,7 +205,7 @@
   </div>
 
   <div id="strava-banner" class="onboard" style="display:none">
-    <b>Connect Strava</b> to pull in your rides. <a href="/api/strava/connect" style="color:var(--amber);font-weight:600">Authorize now →</a>
+    <b>Connect Strava</b> to pull in your activities. <a href="/api/strava/mcp/connect" style="color:var(--amber);font-weight:600">Authorize now →</a>
   </div>
 
   <div id="wahoo-connect-banner" class="onboard" style="display:none">
@@ -305,7 +307,9 @@ async function loadStatus() {
     document.getElementById("onboard").style.display = onboarded ? "none" : "block";
     document.getElementById("goal-badge").textContent = onboarded ? "" : "Setup needed";
     document.getElementById("strava-banner").style.display =
-      (h.strava_configured && !h.strava_connected) ? "block" : "none";
+      (!h.strava_mcp_connected && !h.strava_connected) ? "block" : "none";
+    const src = document.getElementById("strava-src");
+    src.textContent = "Strava: " + (h.strava_source === "mcp" ? "MCP" : "REST");
     // Show connect banner only when the Wahoo app is configured but not yet authorized.
     document.getElementById("wahoo-connect-banner").style.display =
       (h.wahoo_configured && !h.wahoo_connected) ? "block" : "none";
@@ -447,10 +451,16 @@ async function refreshMenuStatus() {
   const dot = (on, label) => `<span><span class="dot ${on ? "on" : ""}"></span>${label}</span>`;
   dots.innerHTML =
     dot(h.authenticated, "Claude auth") +
-    dot(h.strava_connected, h.strava_configured ? "Strava" : "Strava (no app keys)") +
+    (h.strava_source === "mcp"
+      ? dot(h.strava_mcp_connected, "Strava MCP (in use)")
+      : dot(h.strava_connected, h.strava_configured ? "Strava REST (in use)" : "Strava REST (no app keys)")) +
     dot(h.wahoo_connected, h.wahoo_configured ? "Wahoo" : "Wahoo (no app keys)") +
     dot(h.snapshot, "Snapshot");
   document.getElementById("m-strava").textContent = h.strava_connected ? "Re-authorize Strava" : "Authorize Strava";
+  document.getElementById("m-strava-mcp").textContent = h.strava_mcp_connected ? "Re-authorize Strava MCP" : "Authorize Strava MCP";
+  const sw = document.getElementById("m-source");
+  sw.dataset.next = h.strava_source === "mcp" ? "rest" : "mcp";
+  sw.textContent = h.strava_source === "mcp" ? "Using MCP — switch to REST" : "Using REST — switch to MCP";
   document.getElementById("m-wahoo").textContent = h.wahoo_connected ? "Re-authorize Wahoo" : "Authorize Wahoo";
 }
 
@@ -470,6 +480,20 @@ document.getElementById("m-sync").addEventListener("click", async (e) => {
     else menuSay("Sync skipped: " + (d.reason || "unknown"), "err");
     loadDashboard();
   } catch (err) { menuSay("Sync failed: " + err.message, "err"); }
+  finally { btn.disabled = false; }
+});
+
+document.getElementById("m-source").addEventListener("click", async (e) => {
+  const btn = e.target; btn.disabled = true;
+  try {
+    const r = await fetch("/api/debug/strava/source", {
+      method: "PUT", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ source: btn.dataset.next }) });
+    const d = await r.json();
+    if (r.ok) menuSay("Strava source: " + d.source.toUpperCase(), "ok");
+    else menuSay(d.error || "Switch failed", "err");
+    await refreshMenuStatus(); loadDashboard();
+  } catch (err) { menuSay("Switch failed: " + err.message, "err"); }
   finally { btn.disabled = false; }
 });
 

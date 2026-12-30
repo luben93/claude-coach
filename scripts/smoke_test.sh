@@ -6,10 +6,15 @@
 # Phase 1 runs the image with NO credentials and proves every fault path
 # (unconfigured Strava/Wahoo, bad request bodies, upstream 403s surfacing as
 # clean 5xx JSON) leaves the server healthy.
-# Phase 2 mounts scripts/fake_coach.py over app/coach.py to get a slow,
+# It also saves and reads back planned sessions and workouts.
+# Phase 2 gives the real coach a bad token and an unreachable API and proves the
+# chat turn fails as an error and a cue is a 204.
+# Phase 3 mounts scripts/fake_coach.py over app/coach.py to get a slow,
 # deterministic reply, and proves the server-side chat survives client
 # disconnects (resume at offset), rejects concurrent sends with 409, and keeps
-# history across a container restart.
+# history across a container restart. Cues answer, or 204 when the model is slow.
+#
+# No phase downloads Claude Code (COACH_CLAUDE_UPDATE=0): the bundled CLI runs.
 set -euo pipefail
 
 IMAGE="${1:-coach-smoke}"
@@ -52,8 +57,34 @@ print(text if field == "text" else offset, end="" if field == "text" else "\n")
 sse_text()   { sse_parse text; }
 sse_offset() { sse_parse offset; }
 
+TMP="$(mktemp -d)"
 cleanup() { docker rm -f "$NAME" >/dev/null 2>&1 || true; }
-trap cleanup EXIT
+trap 'cleanup; rm -rf "$TMP"' EXIT
+
+start() { # extra docker run args...
+  cleanup
+  docker run -d --name "$NAME" -p "$PORT:8080" -e COACH_CLAUDE_UPDATE=0 "$@" "$IMAGE" >/dev/null
+  wait_up
+}
+json() { # method path body
+  curl -s -X "$1" -H 'Content-Type: application/json' --data "$3" "$BASE$2"
+}
+json_code() { code -X "$1" -H 'Content-Type: application/json' --data "$3" "$BASE$2"; }
+has() { # desc json python-expression over `d`
+  if printf '%s' "$2" | python3 -c "import json,sys; d=json.load(sys.stdin); assert $3, d" 2>/dev/null; then
+    ok "$1"; else bad "$1: $2"; fi
+}
+send_and_wait() { # message -> final history JSON
+  local tid
+  tid=$(json POST /api/chat/send "{\"message\":\"$1\"}" \
+        | python3 -c 'import json,sys;print(json.load(sys.stdin)["turn"]["id"])')
+  STREAM=$(curl -fsS --max-time 90 "$BASE/api/chat/stream?turn_id=$tid&offset=0" || true)
+  sleep 1
+  HISTORY=$(curl -fsS "$BASE/api/chat/history")
+}
+cue() { # workout-id reason
+  printf '{"workout_id":"%s","sport":"run","language":"en","verdict":"ease","reason":"%s","lap":{"index":1,"distance_m":1000,"moving_s":300,"stopped_s":0,"pace_s_km":300}}' "$1" "$2"
+}
 
 wait_up() {
   for _ in $(seq 1 60); do
@@ -64,13 +95,11 @@ wait_up() {
 }
 
 echo "== phase 1: real image, no credentials — fault paths =="
-cleanup
-docker run -d --name "$NAME" -p "$PORT:8080" "$IMAGE" >/dev/null
-wait_up
+start
 check "GET /api/health" 200 "$(code "$BASE/api/health")"
 curl -fsS "$BASE/api/health" | grep -q '"ok": *true' && ok "health ok:true" || bad "health ok:true"
 check "GET / (dashboard)" 200 "$(code "$BASE/")"
-curl -fsS "$BASE/" | grep -q "Cycling Coach" && ok "dashboard renders" || bad "dashboard renders"
+curl -fsS "$BASE/" | grep "Cycling Coach" >/dev/null && ok "dashboard renders" || bad "dashboard renders"
 check "GET /api/snapshot before any sync" 404 "$(code "$BASE/api/snapshot")"
 check "POST /api/sync without Strava app keys" 200 "$(code -X POST "$BASE/api/sync")"
 check "GET /api/strava/activities -> clean 502" 502 "$(code "$BASE/api/strava/activities")"
@@ -85,29 +114,69 @@ check "POST /api/chat/send malformed body -> 400" 400 "$(code -X POST -H 'Conten
 check "POST /api/chat/send empty message -> 400" 400 "$(code -X POST -H 'Content-Type: application/json' --data '{}' "$BASE/api/chat/send")"
 check "POST /api/route missing fields -> 400" 400 "$(code -X POST -H 'Content-Type: application/json' --data '{}' "$BASE/api/route")"
 
-# a real turn: without a token the coach streams its setup guidance — still a
-# complete send -> stream -> history round trip through uvicorn + SSE
-SEND=$(curl -fsS -X POST -H 'Content-Type: application/json' --data '{"message":"hello"}' "$BASE/api/chat/send")
-echo "$SEND" | grep -q '"ok": *true' && ok "chat send accepted" || bad "chat send accepted: $SEND"
-TID=$(echo "$SEND" | python3 -c 'import json,sys;print(json.load(sys.stdin)["turn"]["id"])')
-STREAM=$(curl -fsS --max-time 30 "$BASE/api/chat/stream?turn_id=$TID&offset=0" || true)
+# a real turn: without a token it fails, and the failure says how to set one up
+send_and_wait hello
+echo "$STREAM" | grep -q '"type": *"error".*setup-token' && ok "stream reports the error" || bad "error event: $STREAM"
 echo "$STREAM" | grep -q '"type": *"done"' && ok "stream completes with done" || bad "stream done event"
-sleep 1
-curl -fsS "$BASE/api/chat/history" | python3 -c '
-import json,sys
-d = json.load(sys.stdin)
-roles = [m["role"] for m in d["messages"]]
-assert roles == ["user", "assistant"], roles
-assert d["turn"]["status"] == "done", d["turn"]' \
-  && ok "history has user+assistant, turn done" || bad "history after turn"
+has "failed turn is marked error, no fake reply" "$HISTORY" \
+  '[m["role"] for m in d["messages"]] == ["user"] and d["turn"]["status"] == "error"'
 check "POST /api/chat/clear" 200 "$(code -X POST "$BASE/api/chat/clear")"
 check "server healthy after fault-path barrage" 200 "$(code "$BASE/api/health")"
 
-echo "== phase 2: slow fake coach — resume / busy / restart paths =="
-cleanup
-docker run -d --name "$NAME" -p "$PORT:8080" \
-  -v "$HERE/fake_coach.py:/srv/app/coach.py:ro" "$IMAGE" >/dev/null
-wait_up
+health=$(curl -fsS "$BASE/api/health")
+has "health reports the Claude Code version and model" "$health" 'd["claude_code_version"] and "model" in d'
+
+# planned sessions
+S='{"id":"smoke-1","date":"2026-03-10","sport":"classic_ski","title":"Intervals","steps":[{"name":"Rep","end":{"type":"distance","value":1000},"hr":{"min":140,"max":155},"gear":"double_poling","rest":false,"cue":"Go"}]}'
+check "POST /api/sessions" 200 "$(json_code POST /api/sessions "$S")"
+json POST /api/sessions "${S/Intervals/Changed}" >/dev/null
+has "same id replaces the session" "$(curl -fsS "$BASE/api/sessions?from=2026-03-10&to=2026-03-10")" \
+  'len(d["sessions"]) == 1 and d["sessions"][0]["title"] == "Changed" and d["sessions"][0]["steps"][0]["gear"] == "double_poling"'
+has "whole numbers stay whole (the app reads them as integers)" "$(curl -fsS "$BASE/api/sessions")" \
+  'type(d["sessions"][0]["steps"][0]["hr"]["min"]) is int and type(d["sessions"][0]["steps"][0]["end"]["value"]) is int'
+has "date window excludes it" "$(curl -fsS "$BASE/api/sessions?from=2026-03-11")" 'd["sessions"] == []'
+has "a session without id gets one" "$(json POST /api/sessions '{"date":"2026-04-01","sport":"run","title":"Easy","steps":[]}')" 'd["id"]'
+check "unknown sport -> 422" 422 "$(json_code POST /api/sessions "${S/classic_ski/swim}")"
+
+# uploaded workouts
+W=9B2C7E4A-1F3D-4C8B-9A6E-2D5F8C1B0A47
+B='{"sport":"run","started_at":"2026-03-10T17:00:00Z","ended_at":"2026-03-10T18:00:00Z","distance_m":10000,"moving_s":3500,"laps":[{"index":0,"distance_m":1000,"moving_s":350,"stopped_s":0}],"cues":[]}'
+check "PUT /api/workouts/{id}" 200 "$(json_code PUT "/api/workouts/$W" "$B")"
+check "PUT the same workout again" 200 "$(json_code PUT "/api/workouts/$W" "$B")"
+has "stored once" "$(curl -fsS "$BASE/api/workouts?limit=10")" 'len(d["workouts"]) == 1'
+has "GET /api/workouts/{id}" "$(curl -fsS "$BASE/api/workouts/$W")" 'd["distance_m"] == 10000 and len(d["laps"]) == 1'
+check "bad workout id -> 400" 400 "$(json_code PUT /api/workouts/not-a-uuid "$B")"
+echo "recording" | gzip >"$TMP/rec.gz"
+check "PUT recording" 200 "$(code -X PUT --data-binary "@$TMP/rec.gz" "$BASE/api/workouts/$W/recording")"
+docker exec "$NAME" cat "/data/workouts/$(echo "$W" | tr 'A-F' 'a-f').gz" | cmp -s - "$TMP/rec.gz" \
+  && ok "recording stored byte for byte" || bad "stored recording differs"
+check "recording that is not gzip -> 400" 400 "$(code -X PUT --data-binary plain "$BASE/api/workouts/$W/recording")"
+check "recording with a path as id -> 400" 400 "$(code -X PUT --data-binary "@$TMP/rec.gz" "$BASE/api/workouts/..%5C..%5Cx/recording")"
+check "cue without Claude -> 204" 204 "$(json_code POST /api/live/cue "$(cue w1 'hr high')")"
+
+# a failing `claude update` must not stop `claude setup-token`
+printf '#!/bin/sh\n[ "$1" = update ] && exit 1\necho "ran $*"\n' >"$TMP/claude"
+chmod 755 "$TMP" "$TMP/claude"
+OUT=$(docker run --rm --network none -v "$TMP/claude:/data/claude-home/.local/bin/claude:ro" \
+      "$IMAGE" claude setup-token 2>/dev/null || true)
+echo "$OUT" | grep "ran setup-token" >/dev/null && ok "claude command runs when the update fails" || bad "claude command after failed update: $OUT"
+
+echo "== phase 2: real coach, Claude unreachable =="
+start -e CLAUDE_CODE_OAUTH_TOKEN=smoke-invalid -e ANTHROPIC_BASE_URL=http://127.0.0.1:9 \
+      -e CLAUDE_CODE_MAX_RETRIES=0
+send_and_wait hello
+has "Claude down -> failed turn" "$HISTORY" 'd["turn"]["status"] == "error" and d["turn"]["error"]'
+check "cue with Claude down -> 204" 204 "$(json_code POST /api/live/cue "$(cue w1 'hr high')")"
+check "server healthy after Claude failures" 200 "$(code "$BASE/api/health")"
+
+echo "== phase 3: slow fake coach — cues, resume / busy / restart paths =="
+start -v "$HERE/fake_coach.py:/srv/app/coach.py:ro"
+has "cue" "$(json POST /api/live/cue "$(cue w1 'hr high')")" 'd["text"] == "ease at 5:00/km"'
+check "slow model -> 204" 204 "$(json_code POST /api/live/cue "$(cue w1 slow)")"
+sleep 3
+has "cue session still works after a slow answer" "$(json POST /api/live/cue "$(cue w1 'hr high')")" 'd["text"] == "ease at 5:00/km"'
+has "health reports the model last used" "$(curl -fsS "$BASE/api/health")" 'd["model"] == "fake-haiku"'
+json POST /api/sessions "$S" >/dev/null
 SEND=$(curl -fsS -X POST -H 'Content-Type: application/json' --data '{"message":"stream test"}' "$BASE/api/chat/send")
 TID=$(echo "$SEND" | python3 -c 'import json,sys;print(json.load(sys.stdin)["turn"]["id"])')
 
@@ -134,6 +203,45 @@ wait_up
 GONE=$(curl -fsS --max-time 10 "$BASE/api/chat/stream?turn_id=$TID&offset=0" || true)
 echo "$GONE" | grep -q '"type": *"gone"' && ok "stale turn after restart -> gone event" || bad "gone event: $GONE"
 curl -fsS "$BASE/api/chat/history" | grep -q "stream test" && ok "history survives restart" || bad "history survives restart"
+
+has "sessions survive restart" "$(curl -fsS "$BASE/api/sessions")" 'len(d["sessions"]) == 1'
+
+echo "== phase 4: Strava MCP against a fake Strava =="
+start -v "$HERE/fake_strava.py:/srv/fake_strava.py:ro" \
+      -e STRAVA_MCP_URL=http://127.0.0.1:9999/mcp -e STRAVA_MCP_OAUTH_URL=http://127.0.0.1:9999 \
+      -e STRAVA_API_URL=http://127.0.0.1:9999/api/v3 \
+      -e STRAVA_CLIENT_ID=fake -e STRAVA_CLIENT_SECRET=fake
+docker exec -d "$NAME" python /srv/fake_strava.py
+docker exec "$NAME" sh -c 'echo "{\"access_token\":\"a\",\"refresh_token\":\"r\",\"expires_at\":9999999999}" >/data/strava_tokens.json'
+sleep 3
+check "source mcp before sign-in -> 409" 409 "$(json_code PUT /api/debug/strava/source '{"source":"mcp"}')"
+check "compare before sign-in -> 503" 503 "$(code "$BASE/api/debug/strava/compare")"
+LOCATION=$(curl -s -o /dev/null -w '%{redirect_url}' "$BASE/api/strava/mcp/connect")
+QUERY=$(printf '%s' "$LOCATION" | python3 -c 'import sys,urllib.parse as u; q=dict(u.parse_qsl(u.urlsplit(sys.stdin.read()).query)); print("code="+q["code_challenge"]+"&state="+q["state"])')
+check "callback with a foreign state is refused" 502 "$(code "$BASE/api/strava/mcp/callback?code=x&state=nope")"
+REFUSED=$(curl -s "$BASE/api/strava/mcp/callback?code=wrong&${QUERY#*&}")
+LOGS=$(docker logs "$NAME" 2>&1)
+case "$REFUSED$LOGS" in
+  *echoed-request*) bad "Strava's reply body is passed on: $REFUSED" ;;
+  *) ok "a refused sign-in does not pass on Strava's reply body" ;;
+esac
+case "$LOGS" in *invalid_grant*) ok "the log names the OAuth error" ;; *) bad "OAuth error missing from the log" ;; esac
+LOCATION=$(curl -s -o /dev/null -w '%{redirect_url}' "$BASE/api/strava/mcp/connect")
+QUERY=$(printf '%s' "$LOCATION" | python3 -c 'import sys,urllib.parse as u; q=dict(u.parse_qsl(u.urlsplit(sys.stdin.read()).query)); print("code="+q["code_challenge"]+"&state="+q["state"])')
+check "sign-in with registration and PKCE" 307 "$(code "$BASE/api/strava/mcp/callback?$QUERY")"
+has "compare reports fields, laps and streams" "$(curl -s "$BASE/api/debug/strava/compare?limit=2")" \
+  'd["only_in_rest"] == ["2"] and d["activities"][0]["missing_in_mcp"] == ["max_heartrate"] and list(d["activities"][0]["differs"]) == ["elevation_gain"] and d["activities"][0]["laps"] == {"rest": 2, "mcp": 1} and d["activities"][0]["streams"]["mcp"] == ["heartrate", "time"] and d["timing_ms"]["mcp"]'
+has "signing in makes MCP the source" "$(curl -fsS "$BASE/api/health")" 'd["strava_source"] == "mcp" and d["strava_mcp_connected"]'
+has "sync reads through MCP" "$(curl -fsS -X POST "$BASE/api/sync")" 'd["synced"] and d["source"] == "mcp"'
+has "snapshot has MCP data" "$(curl -fsS "$BASE/api/snapshot")" 'd["source"] == "mcp" and d["rides"][0]["avg_hr"] == 150 and d["rides"][0]["moving_s"] == 3000'
+check "REST activities closed in MCP mode" 409 "$(code "$BASE/api/strava/activities")"
+check "REST streams closed in MCP mode" 409 "$(code "$BASE/api/strava/activity/1/streams")"
+curl -fsS "$BASE/" | grep 'id="m-source"' >/dev/null && ok "page has the source switch" || bad "source switch missing"
+has "switch source to rest" "$(json PUT /api/debug/strava/source '{"source":"rest"}')" 'd["source"] == "rest"'
+has "health shows rest" "$(curl -fsS "$BASE/api/health")" 'd["strava_source"] == "rest"'
+check "REST activities open again" 200 "$(code "$BASE/api/strava/activities")"
+has "switch source to mcp" "$(json PUT /api/debug/strava/source '{"source":"mcp"}')" 'd["source"] == "mcp"'
+check "unknown source -> 422" 422 "$(json_code PUT /api/debug/strava/source '{"source":"x"}')"
 
 echo
 echo "== $pass passed, $fail failed =="

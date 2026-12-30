@@ -51,6 +51,7 @@ def normalize_ride(a: dict[str, Any]) -> dict[str, Any]:
         "date": dt.strftime("%a %b %-d, %H:%M") if dt else None,
         "iso_date": dt.isoformat() if dt else None,
         "distance_km": _km(summary.get("distance")),
+        "moving_s": summary.get("moving_time"),
         "elevation_m": summary.get("elevation_gain"),
         "avg_hr": summary.get("average_heartrate") or summary.get("avg_hr"),
         "avg_watts": summary.get("average_watts") or summary.get("avg_watts"),

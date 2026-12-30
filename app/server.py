@@ -12,6 +12,10 @@ LAN-only by intent; no UI auth. Endpoints:
   POST /api/chat/clear         -> wipe the conversation
   GET  /api/strava/connect     -> redirect to Strava OAuth (one-time)
   GET  /api/strava/callback    -> OAuth redirect target; stores tokens
+  GET  /api/strava/mcp/connect -> sign in to Strava's MCP server (one-time)
+  GET  /api/strava/mcp/callback
+  GET  /api/debug/strava/compare?limit=   -> REST vs MCP, same activities
+  PUT  /api/debug/strava/source           -> {source: rest|mcp} for the chat
   GET  /api/strava/activities  -> activity history (with ids); paged, and
                                   windowed by ?after=&before=
   GET  /api/strava/activity/{id}          -> full activity detail
@@ -23,6 +27,12 @@ LAN-only by intent; no UI auth. Endpoints:
   POST /api/wahoo/push         -> create Wahoo plan + schedule workout on ELEMNT
   GET  /api/wahoo/plans        -> list locally saved Wahoo plans
   PUT  /api/wahoo/push/{id}    -> re-upload plan + reschedule workout
+  GET  /api/sessions?from=&to= -> planned sessions
+  POST /api/sessions           -> save a session; the same id replaces it
+  POST /api/live/cue           -> one spoken line for a verdict, or 204
+  PUT  /api/workouts/{id}      -> upload a workout (safe to repeat)
+  PUT  /api/workouts/{id}/recording -> raw gzip recording
+  GET  /api/workouts[/{id}]    -> uploaded workouts
 """
 from __future__ import annotations
 
@@ -30,19 +40,24 @@ import asyncio
 import json
 import logging
 import time
+import uuid
+from typing import Literal
 from datetime import datetime, timezone
 from pathlib import Path
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import (
     FileResponse,
     JSONResponse,
     RedirectResponse,
+    Response,
     StreamingResponse,
 )
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
 
-from . import chat, coach, config, routes, strava, sync, wahoo
+from . import chat, claude_cli, coach, config, db, live, routes, strava, strava_mcp, sync, wahoo
+from .models import CueRequest, Session, Workout
 from .snapshot import read_snapshot
 
 # Logging: explicit level (override with COACH_LOG_LEVEL), timestamped, named.
@@ -100,6 +115,7 @@ async def access_log(request: Request, call_next):
 async def _startup() -> None:
     config.DATA_DIR.mkdir(parents=True, exist_ok=True)
     config.MEMORY_DIR.mkdir(parents=True, exist_ok=True)
+    db.init()
     asyncio.create_task(sync.loop())
     log.info("coach up — data=%s memory=%s", config.DATA_DIR, config.MEMORY_DIR)
     log.info("public url=%s", config.PUBLIC_BASE_URL)
@@ -115,18 +131,28 @@ async def _startup() -> None:
         log.warning("Wahoo app configured but NOT authorized — visit /api/wahoo/connect once")
 
 
+@app.on_event("shutdown")
+async def _shutdown() -> None:
+    await live.shutdown()
+
+
 @app.get("/api/health")
 async def health() -> JSONResponse:
+    cli_version = await asyncio.to_thread(claude_cli.version)
     return JSONResponse({
         "ok": True,
         "sdk": coach.SDK_AVAILABLE,
         "authenticated": bool(config.claude_oauth_token()),
         "strava_configured": config.strava_configured(),
         "strava_connected": strava.is_connected(),
+        "strava_mcp_connected": strava_mcp.is_connected(),
+        "strava_source": strava_mcp.source(),
         "wahoo_configured": config.wahoo_configured(),
         "wahoo_connected": wahoo.is_connected(),
         "onboarded": config.is_onboarded(),
         "snapshot": config.SNAPSHOT_PATH.exists(),
+        "claude_code_version": cli_version,
+        "model": claude_cli.last_model,
     })
 
 
@@ -163,6 +189,72 @@ async def strava_callback(code: str = "", error: str = "") -> RedirectResponse:
     # first connect → kick a sync so the dashboard fills immediately
     asyncio.create_task(sync.run_once())
     return RedirectResponse("/?strava=connected")
+
+
+# --- Strava MCP (optional second source) -------------------------------------
+def _mcp_redirect_uri() -> str:
+    return config.PUBLIC_BASE_URL.rstrip("/") + "/api/strava/mcp/callback"
+
+
+def _failed(what: str, e: Exception) -> JSONResponse:
+    """Details go to the log, not to the client."""
+    log.warning("%s failed: %s", what, e)
+    return JSONResponse({"error": f"{what} failed, see the server log"}, status_code=502)
+
+
+@app.get("/api/strava/mcp/connect")
+async def strava_mcp_connect() -> Response:
+    try:
+        url = await asyncio.to_thread(strava_mcp.authorize_url, _mcp_redirect_uri())
+    except strava.StravaError as e:
+        return _failed("Strava MCP sign-in", e)
+    return RedirectResponse(url)
+
+
+@app.get("/api/strava/mcp/callback")
+async def strava_mcp_callback(code: str = "", state: str = "", error: str = "") -> Response:
+    if error or not code:
+        log.warning("Strava MCP sign-in not completed: %s", error or "no code")
+        return JSONResponse({"error": error or "missing code"}, status_code=400)
+    try:
+        await asyncio.to_thread(strava_mcp.exchange_code, code, state)
+    except strava.StravaError as e:
+        return _failed("Strava MCP sign-in", e)
+    asyncio.create_task(sync.run_once())
+    return RedirectResponse("/?strava_mcp=connected")
+
+
+@app.get("/api/debug/strava/compare")
+async def strava_compare(limit: int = 3) -> JSONResponse:
+    if not strava.is_connected() or not strava_mcp.is_connected():
+        return JSONResponse(
+            {"error": "connect both /api/strava/connect and /api/strava/mcp/connect first"},
+            status_code=503)
+    try:
+        return JSONResponse(await strava_mcp.compare(max(1, min(limit, 10))))
+    except strava.StravaError as e:
+        return _failed("Strava comparison", e)
+
+
+class StravaSource(BaseModel):
+    source: Literal["rest", "mcp"]
+
+
+@app.put("/api/debug/strava/source")
+async def strava_source(body: StravaSource) -> JSONResponse:
+    if body.source == "mcp" and not strava_mcp.is_connected():
+        return JSONResponse({"error": "connect /api/strava/mcp/connect first"}, status_code=409)
+    strava_mcp.set_source(body.source)
+    asyncio.create_task(sync.run_once())   # the snapshot follows the source
+    return JSONResponse({"source": strava_mcp.source()})
+
+
+def _rest_closed() -> JSONResponse | None:
+    """In MCP mode the model must not be able to fetch REST data."""
+    if strava_mcp.source() != "mcp":
+        return None
+    return JSONResponse({"error": "Strava source is MCP: use the mcp__strava__ tools"},
+                        status_code=409)
 
 
 @app.get("/api/wahoo/connect")
@@ -276,6 +368,8 @@ async def strava_activities(
     analysing an old race or block. Each activity carries its `sport_type`; there
     is no sport parameter because Strava's public API has none to pass it to.
     """
+    if closed := _rest_closed():
+        return closed
     limit = max(1, min(limit, 200))  # keep a stray ?limit=5000 out of the agent's context
     try:
         acts = await asyncio.to_thread(
@@ -295,6 +389,8 @@ async def strava_activities(
 
 @app.get("/api/strava/activity/{activity_id}")
 async def strava_activity(activity_id: str) -> JSONResponse:
+    if closed := _rest_closed():
+        return closed
     try:
         detail = await asyncio.to_thread(strava.get_activity, activity_id)
     except strava.StravaError as e:
@@ -306,6 +402,8 @@ async def strava_activity(activity_id: str) -> JSONResponse:
 async def strava_activity_streams(
     activity_id: str, keys: str = "", max_points: int = 400
 ) -> JSONResponse:
+    if closed := _rest_closed():
+        return closed
     try:
         streams = await asyncio.to_thread(
             strava.get_activity_streams, activity_id,
@@ -464,6 +562,80 @@ async def wahoo_update(external_id: str, req: Request) -> JSONResponse:
     })
     wahoo.save_local(safe, meta, plan)
     return JSONResponse({"ok": True})
+
+
+# --- planned sessions, live cues, recorded workouts (the iPhone app) ---------
+MAX_RECORDING_BYTES = 200 * 1024 * 1024
+
+
+@app.get("/api/sessions")
+def get_sessions(first: str = Query("", alias="from"), to: str = "") -> JSONResponse:
+    return JSONResponse({"sessions": db.list_sessions(first, to)})
+
+
+@app.post("/api/sessions")
+def post_session(session: Session) -> JSONResponse:
+    return JSONResponse(db.save_session(session.model_dump(exclude_none=True)))
+
+
+@app.post("/api/live/cue")
+async def live_cue(req: CueRequest) -> Response:
+    text = await live.cue(req)
+    return JSONResponse({"text": text}) if text else Response(status_code=204)
+
+
+def _workout_id(value: str) -> str:
+    """The phone's UUID, checked before it goes near the database or a path."""
+    try:
+        if str(uuid.UUID(value)) == value.lower():
+            return value
+    except ValueError:
+        pass
+    raise HTTPException(400, "workout id must be a UUID")
+
+
+@app.put("/api/workouts/{workout_id}")
+async def put_workout(workout_id: str, workout: Workout) -> JSONResponse:
+    workout_id = _workout_id(workout_id)
+    saved = await asyncio.to_thread(
+        db.save_workout, workout_id, workout.model_dump(exclude_none=True))
+    live.close(workout_id)
+    return JSONResponse(saved)
+
+
+@app.put("/api/workouts/{workout_id}/recording")
+async def put_recording(workout_id: str, req: Request) -> JSONResponse:
+    name = _workout_id(workout_id).lower()
+    path = db.RECORDINGS_DIR / f"{name}.gz"
+    part = db.RECORDINGS_DIR / f"{name}.{uuid.uuid4().hex}.part"
+    size, head = 0, b""
+    try:
+        with part.open("wb") as out:
+            async for chunk in req.stream():
+                size += len(chunk)
+                if size > MAX_RECORDING_BYTES:
+                    raise HTTPException(413, "recording too large")
+                head = (head + chunk[:2])[:2]
+                await asyncio.to_thread(out.write, chunk)
+        if head != b"\x1f\x8b":
+            raise HTTPException(400, "body must be gzip")
+        part.replace(path)  # a retry or a broken upload never leaves half a file
+    finally:
+        part.unlink(missing_ok=True)
+    return JSONResponse({"ok": True, "bytes": size})
+
+
+@app.get("/api/workouts")
+def get_workouts(limit: int = 20) -> JSONResponse:
+    return JSONResponse({"workouts": db.list_workouts(max(1, min(limit, 200)))})
+
+
+@app.get("/api/workouts/{workout_id}")
+def get_workout(workout_id: str) -> JSONResponse:
+    workout = db.get_workout(_workout_id(workout_id))
+    if workout is None:
+        return JSONResponse({"error": "not found"}, status_code=404)
+    return JSONResponse(workout)
 
 
 def _sse(obj: dict) -> str:
