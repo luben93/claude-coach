@@ -43,7 +43,7 @@ async def token(request):
     form = await request.form()
     digest = hashlib.sha256(form.get("code_verifier", "").encode()).digest()
     if form.get("code") != base64.urlsafe_b64encode(digest).decode().rstrip("="):
-        return JSONResponse({"error": "invalid_grant"}, status_code=400)
+        return JSONResponse({"error": "invalid_grant", "error_description": "echoed-request"}, status_code=400)
     return JSONResponse({"access_token": "fake-mcp-token", "refresh_token": "r",
                          "expires_in": 3600})
 

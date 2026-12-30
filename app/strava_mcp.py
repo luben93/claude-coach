@@ -36,6 +36,9 @@ STATE_PATH = config.DATA_DIR / "strava_mcp.json"      # client registration + to
 SOURCE_PATH = config.DATA_DIR / "strava_source.json"
 
 _refreshing = threading.Lock()      # the refresh token may rotate: one at a time
+# Only these words from an error reply are ever logged: the body may echo what we sent.
+_OAUTH_ERRORS = ("invalid_grant", "invalid_client_metadata", "invalid_client",
+                 "invalid_redirect_uri", "invalid_request", "invalid_scope")
 _pending: dict[str, str] = {}       # state -> PKCE verifier, one sign-in at a time
 
 
@@ -82,9 +85,10 @@ def _post(url: str, data: bytes, content_type: str) -> dict[str, Any]:
         with urllib.request.urlopen(req, timeout=20) as resp:
             return json.loads(resp.read().decode())
     except urllib.error.HTTPError as e:
-        detail = e.read().decode(errors="replace")[:300]
-        log.error("POST %s failed: HTTP %s %s", url, e.code, detail)
-        raise StravaMCPError(f"Strava refused (HTTP {e.code}): {detail}") from e
+        reply = e.read().decode(errors="replace")
+        reason = next((word for word in _OAUTH_ERRORS if word in reply), "no known error code")
+        log.error("Strava OAuth request refused: HTTP %s (%s)", e.code, reason)
+        raise StravaMCPError(f"Strava refused (HTTP {e.code}, {reason})") from e
     except (urllib.error.URLError, ValueError) as e:
         raise StravaMCPError(f"Strava unreachable or unreadable: {e}") from e
 

@@ -219,6 +219,15 @@ check "compare before sign-in -> 503" 503 "$(code "$BASE/api/debug/strava/compar
 LOCATION=$(curl -s -o /dev/null -w '%{redirect_url}' "$BASE/api/strava/mcp/connect")
 QUERY=$(printf '%s' "$LOCATION" | python3 -c 'import sys,urllib.parse as u; q=dict(u.parse_qsl(u.urlsplit(sys.stdin.read()).query)); print("code="+q["code_challenge"]+"&state="+q["state"])')
 check "callback with a foreign state is refused" 502 "$(code "$BASE/api/strava/mcp/callback?code=x&state=nope")"
+REFUSED=$(curl -s "$BASE/api/strava/mcp/callback?code=wrong&${QUERY#*&}")
+LOGS=$(docker logs "$NAME" 2>&1)
+case "$REFUSED$LOGS" in
+  *echoed-request*) bad "Strava's reply body is passed on: $REFUSED" ;;
+  *) ok "a refused sign-in does not pass on Strava's reply body" ;;
+esac
+case "$LOGS" in *invalid_grant*) ok "the log names the OAuth error" ;; *) bad "OAuth error missing from the log" ;; esac
+LOCATION=$(curl -s -o /dev/null -w '%{redirect_url}' "$BASE/api/strava/mcp/connect")
+QUERY=$(printf '%s' "$LOCATION" | python3 -c 'import sys,urllib.parse as u; q=dict(u.parse_qsl(u.urlsplit(sys.stdin.read()).query)); print("code="+q["code_challenge"]+"&state="+q["state"])')
 check "sign-in with registration and PKCE" 307 "$(code "$BASE/api/strava/mcp/callback?$QUERY")"
 has "compare reports fields, laps and streams" "$(curl -s "$BASE/api/debug/strava/compare?limit=2")" \
   'd["only_in_rest"] == ["2"] and d["activities"][0]["missing_in_mcp"] == ["max_heartrate"] and list(d["activities"][0]["differs"]) == ["elevation_gain"] and d["activities"][0]["laps"] == {"rest": 2, "mcp": 1} and d["activities"][0]["streams"]["mcp"] == ["heartrate", "time"] and d["timing_ms"]["mcp"]'

@@ -196,12 +196,18 @@ def _mcp_redirect_uri() -> str:
     return config.PUBLIC_BASE_URL.rstrip("/") + "/api/strava/mcp/callback"
 
 
+def _failed(what: str, e: Exception) -> JSONResponse:
+    """Details go to the log, not to the client."""
+    log.warning("%s failed: %s", what, e)
+    return JSONResponse({"error": f"{what} failed, see the server log"}, status_code=502)
+
+
 @app.get("/api/strava/mcp/connect")
 async def strava_mcp_connect() -> Response:
     try:
         url = await asyncio.to_thread(strava_mcp.authorize_url, _mcp_redirect_uri())
     except strava.StravaError as e:
-        return JSONResponse({"error": str(e)}, status_code=502)
+        return _failed("Strava MCP sign-in", e)
     return RedirectResponse(url)
 
 
@@ -213,7 +219,7 @@ async def strava_mcp_callback(code: str = "", state: str = "", error: str = "") 
     try:
         await asyncio.to_thread(strava_mcp.exchange_code, code, state)
     except strava.StravaError as e:
-        return JSONResponse({"error": str(e)}, status_code=502)
+        return _failed("Strava MCP sign-in", e)
     asyncio.create_task(sync.run_once())
     return RedirectResponse("/?strava_mcp=connected")
 
@@ -227,7 +233,7 @@ async def strava_compare(limit: int = 3) -> JSONResponse:
     try:
         return JSONResponse(await strava_mcp.compare(max(1, min(limit, 10))))
     except strava.StravaError as e:
-        return JSONResponse({"error": str(e)}, status_code=502)
+        return _failed("Strava comparison", e)
 
 
 class StravaSource(BaseModel):
