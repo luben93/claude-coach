@@ -4,3 +4,4 @@ aiofiles>=23.0
 claude-agent-sdk>=0.2.205
 mcp>=2.4
 opentelemetry-api>=1.0.0
+numpy>=2.0

@@ -93,6 +93,20 @@ which source is in use.
   activities from both and reports differing and missing fields, lap counts,
   streams and timing.
 
+## Workout analysis
+
+Every uploaded workout gets an analysis without being asked
+(`GET /api/workouts/{id}/analysis`, `POST` to make it again): planned against
+done, progress against earlier workouts, and a next session with heart rate
+targets, saved under `/api/sessions`. It runs about a minute after the recording
+arrives, or ten minutes after a workout that has none. The numbers are calculated
+in code; Claude words them. Heart rate missing from the phone is taken from the
+same activity in Strava; only the results are kept.
+
+For classic skiing it estimates double poling, diagonal and glide from the
+phone's motion. That needs the phone on the upper body: stretches with it in a
+leg pocket aren't judged. The thresholds come from a single session.
+
 ## One-time setup
 
 ### 1. Register Strava + Wahoo apps and configure `.env`

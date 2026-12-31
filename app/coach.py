@@ -22,7 +22,7 @@ import logging
 import os
 from typing import Any, AsyncIterator
 
-from . import claude_cli, config, strava_mcp
+from . import claude_cli, config, db, strava_mcp
 
 log = logging.getLogger("coach.agent")
 
@@ -129,6 +129,9 @@ curl -s -X POST http://localhost:{PORT}/api/sessions -H "Content-Type: applicati
 - The same `id` replaces the session, so reuse it when you change a plan. Optional `notes`.
 - What is already planned: `curl -s "http://localhost:{PORT}/api/sessions?from=2026-03-09&to=2026-03-15"`
 - What the athlete actually did with the app, with laps, cues heard and ski gears: `curl -s "http://localhost:{PORT}/api/workouts?limit=10"` and `.../api/workouts/<id>`
+
+## Analyses of finished workouts
+Every workout recorded with the app gets an analysis on its own, shown in the app: planned against done, progress, and ski technique estimated from the phone's motion. It also keeps `training_state.md` (fatigue and weak points) in your memory and makes sure a next session is planned. The latest headlines are in your context; the whole one, with the text the athlete saw, is at `curl -s "http://localhost:{PORT}/api/workouts/<id>/analysis"`. Build on it rather than redoing it, and read `training_state.md` before planning.
 
 ## Routes
 You can generate bike GPX routes with brouter (bike routes only). When the athlete asks for a route, run the bundled script via bash:
@@ -307,12 +310,40 @@ async def stream_reply(message: str, history: list[dict[str, str]]) -> AsyncIter
         raise CoachError("Not authenticated. Run `claude setup-token` and save the token to "
                          "the mounted volume (CLAUDE_CODE_OAUTH_TOKEN).")
 
-    prompt = _strava_context() + _format_history(history) + message
+    prompt = _strava_context() + _analysis_context() + _format_history(history) + message
     cli = await asyncio.to_thread(claude_cli.cli_path)
     token = await asyncio.to_thread(_strava_mcp_token)
+    async for text in _texts(prompt, _options(cli, mcp_token=token)):
+        yield text
+
+
+async def analyze(system_prompt: str, prompt: str) -> str:
+    """One answer with no tools and no settings from disk (see analysis.py)."""
+    if not SDK_AVAILABLE or not config.claude_oauth_token():
+        raise CoachError("Claude is not set up")
+    cli = await asyncio.to_thread(claude_cli.cli_path)
+    options = ClaudeAgentOptions(
+        model=config.MODEL, system_prompt=system_prompt, tools=[], setting_sources=[],
+        strict_mcp_config=True, permission_mode="dontAsk", cwd=str(config.MEMORY_DIR),
+        cli_path=cli)
+    return "".join([text async for text in _texts(prompt, options)])
+
+
+def _analysis_context() -> str:
+    rows = db.recent_analyses(3)
+    if not rows:
+        return ""
+    lines = ["[Latest workout analyses:]"]
+    lines += [f"  - {started[:10]} · workout {a['workout_id']} · to plan: {a['to_plan']} · {a['headline']}"
+              for started, a in rows]
+    return "\n".join(lines) + "\n\n"
+
+
+async def _texts(prompt: str, options: "ClaudeAgentOptions") -> AsyncIterator[str]:
+    """The reply's text; raises CoachError however Claude fails."""
     failure = None
     try:
-        async for msg in query(prompt=prompt, options=_options(cli, mcp_token=token)):
+        async for msg in query(prompt=prompt, options=options):
             claude_cli.saw_model(msg)
             content = getattr(msg, "content", None)
             # The CLI reports API failures as messages, not as exceptions.
