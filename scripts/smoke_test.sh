@@ -74,6 +74,15 @@ has() { # desc json python-expression over `d`
   if printf '%s' "$2" | python3 -c "import json,sys; d=json.load(sys.stdin); assert $3, d" 2>/dev/null; then
     ok "$1"; else bad "$1: $2"; fi
 }
+start_fake_strava() {
+  docker exec -d "$NAME" python /srv/fake_strava.py
+  docker exec "$NAME" python -c '
+import socket, time
+for _ in range(100):
+    try: socket.create_connection(("127.0.0.1", 9999), 1).close(); break
+    except OSError: time.sleep(0.2)
+'
+}
 send_and_wait() { # message -> final history JSON
   local tid
   tid=$(json POST /api/chat/send "{\"message\":\"$1\"}" \
@@ -211,9 +220,8 @@ start -v "$HERE/fake_strava.py:/srv/fake_strava.py:ro" \
       -e STRAVA_MCP_URL=http://127.0.0.1:9999/mcp -e STRAVA_MCP_OAUTH_URL=http://127.0.0.1:9999 \
       -e STRAVA_API_URL=http://127.0.0.1:9999/api/v3 \
       -e STRAVA_CLIENT_ID=fake -e STRAVA_CLIENT_SECRET=fake
-docker exec -d "$NAME" python /srv/fake_strava.py
+start_fake_strava
 docker exec "$NAME" sh -c 'echo "{\"access_token\":\"a\",\"refresh_token\":\"r\",\"expires_at\":9999999999}" >/data/strava_tokens.json'
-sleep 3
 check "source mcp before sign-in -> 409" 409 "$(json_code PUT /api/debug/strava/source '{"source":"mcp"}')"
 check "compare before sign-in -> 503" 503 "$(code "$BASE/api/debug/strava/compare")"
 LOCATION=$(curl -s -o /dev/null -w '%{redirect_url}' "$BASE/api/strava/mcp/connect")
@@ -242,6 +250,33 @@ has "health shows rest" "$(curl -fsS "$BASE/api/health")" 'd["strava_source"] ==
 check "REST activities open again" 200 "$(code "$BASE/api/strava/activities")"
 has "switch source to mcp" "$(json PUT /api/debug/strava/source '{"source":"mcp"}')" 'd["source"] == "mcp"'
 check "unknown source -> 422" 422 "$(json_code PUT /api/debug/strava/source '{"source":"x"}')"
+
+echo "== phase 5: Strava MCP sign-in made elsewhere, handed over in STRAVA_MCP_SIGNIN =="
+docker cp "$HERE/strava_mcp_signin.py" "$NAME:/tmp/strava_mcp_signin.py"
+docker exec -d -e PYTHONPATH=/srv "$NAME" sh -c \
+  'python -u /tmp/strava_mcp_signin.py --no-browser --port 8765 --out /tmp/signin.env >/tmp/signin.log 2>&1'
+sleep 2
+docker exec "$NAME" python -c '
+import re, urllib.parse as u, urllib.request
+url = re.search(r"https?://\S+/authorize\?\S+", open("/tmp/signin.log").read()).group(0)
+q = dict(u.parse_qsl(u.urlsplit(url).query))
+assert q["redirect_uri"] == "http://localhost:8765/api/strava/mcp/callback", q
+urllib.request.urlopen("http://127.0.0.1:8765/api/strava/mcp/callback?" + u.urlencode({"code": q["code_challenge"], "state": q["state"]}), timeout=10)
+' >/dev/null 2>&1 || true
+sleep 1
+SIGNIN=$(docker exec "$NAME" cat /tmp/signin.env 2>/dev/null | sed -n 's/^STRAVA_MCP_SIGNIN=//p' || true)
+[ -n "$SIGNIN" ] && ok "sign-in script writes the env value" || bad "sign-in script wrote no value"
+case "$(docker exec "$NAME" cat /tmp/signin.log 2>/dev/null || true)" in
+  *"${SIGNIN:-no-value}"*) bad "sign-in script prints the secret value" ;;
+  *) ok "sign-in script does not print the secret value" ;;
+esac
+start -v "$HERE/fake_strava.py:/srv/fake_strava.py:ro" \
+      -e STRAVA_MCP_URL=http://127.0.0.1:9999/mcp -e STRAVA_MCP_OAUTH_URL=http://127.0.0.1:9999 \
+      -e STRAVA_MCP_SIGNIN="$SIGNIN"
+start_fake_strava
+has "env sign-in connects a fresh server" "$(curl -fsS "$BASE/api/health")" 'd["strava_source"] == "mcp" and d["strava_mcp_connected"]'
+check "authorize button still redirects" 307 "$(code "$BASE/api/strava/mcp/connect")"
+has "an unfinished authorize keeps the sign-in" "$(curl -fsS "$BASE/api/health")" 'd["strava_mcp_connected"]'
 
 echo
 echo "== $pass passed, $fail failed =="

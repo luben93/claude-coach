@@ -39,7 +39,7 @@ _refreshing = threading.Lock()      # the refresh token may rotate: one at a tim
 # Only these words from an error reply are ever logged: the body may echo what we sent.
 _OAUTH_ERRORS = ("invalid_grant", "invalid_client_metadata", "invalid_client",
                  "invalid_redirect_uri", "invalid_request", "invalid_scope")
-_pending: dict[str, str] = {}       # state -> PKCE verifier, one sign-in at a time
+_pending: dict[str, tuple[str, dict[str, Any], str]] = {}  # state -> verifier, client, redirect
 
 
 class StravaMCPError(strava.StravaError):
@@ -47,7 +47,30 @@ class StravaMCPError(strava.StravaError):
 
 
 # --- storage ----------------------------------------------------------------
+def _seed() -> None:
+    """Take over a sign-in made on another computer (scripts/strava_mcp_signin.py).
+
+    Imported once per value: refreshed tokens on the volume then win over it."""
+    value = os.environ.get("STRAVA_MCP_SIGNIN", "").strip()
+    if not value:
+        return
+    mark = hashlib.sha256(value.encode()).hexdigest()
+    try:
+        if json.loads(STATE_PATH.read_text()).get("seed") == mark:
+            return
+    except (OSError, ValueError):
+        pass
+    try:
+        state = json.loads(base64.b64decode(value, validate=True))
+        state["client"]["client_id"], state["redirect_uri"], state["tokens"]["access_token"]
+    except (ValueError, KeyError, TypeError):
+        log.error("STRAVA_MCP_SIGNIN is not a value from scripts/strava_mcp_signin.py")
+        return
+    _save({**state, "seed": mark})
+
+
 def _load() -> dict[str, Any]:
+    _seed()
     try:
         return json.loads(STATE_PATH.read_text())
     except (OSError, json.JSONDecodeError):
@@ -108,17 +131,18 @@ def _register(redirect_uri: str) -> dict[str, Any]:
 
 def authorize_url(redirect_uri: str) -> str:
     state = _load()
-    if state.get("redirect_uri") != redirect_uri or not state.get("client"):
-        state = {"client": _register(redirect_uri), "redirect_uri": redirect_uri}
-        _save(state)
+    if state.get("redirect_uri") == redirect_uri and state.get("client"):
+        client = state["client"]
+    else:
+        client = _register(redirect_uri)
     verifier = secrets.token_urlsafe(48)
     nonce = secrets.token_urlsafe(16)
     _pending.clear()
-    _pending[nonce] = verifier
+    _pending[nonce] = (verifier, client, redirect_uri)
     challenge = base64.urlsafe_b64encode(
         hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
     return f"{OAUTH_BASE}/authorize?" + urllib.parse.urlencode({
-        "client_id": state["client"]["client_id"], "response_type": "code",
+        "client_id": client["client_id"], "response_type": "code",
         "redirect_uri": redirect_uri, "scope": SCOPE, "state": nonce,
         "code_challenge": challenge, "code_challenge_method": "S256",
         "resource": MCP_URL,
@@ -141,12 +165,16 @@ def _token_request(state: dict[str, Any], fields: dict[str, str]) -> None:
 
 
 def exchange_code(code: str, nonce: str) -> None:
-    verifier = _pending.pop(nonce, None)
-    if not verifier:
+    attempt = _pending.pop(nonce, None)
+    if not attempt:
         raise StravaMCPError("unknown sign-in attempt — start again")
-    state = _load()
+    verifier, client, redirect_uri = attempt
+    # A new state, saved only on success: an unfinished sign-in keeps the old one.
+    state = {"client": client, "redirect_uri": redirect_uri}
+    if seed := _load().get("seed"):
+        state["seed"] = seed
     _token_request(state, {"grant_type": "authorization_code", "code": code,
-                           "redirect_uri": state["redirect_uri"],
+                           "redirect_uri": redirect_uri,
                            "code_verifier": verifier})
     log.info("strava MCP connected")
 

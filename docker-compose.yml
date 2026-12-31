@@ -24,6 +24,9 @@ services:
       # Strava OAuth app credentials (REST client + OAuth). Set in .env.
       STRAVA_CLIENT_ID: ${STRAVA_CLIENT_ID:-}
       STRAVA_CLIENT_SECRET: ${STRAVA_CLIENT_SECRET:-}
+      # Strava MCP sign-in made with scripts/strava_mcp_signin.py. Needed when
+      # Strava refuses COACH_PUBLIC_URL as the callback.
+      STRAVA_MCP_SIGNIN: ${STRAVA_MCP_SIGNIN:-}
       # Wahoo OAuth app credentials — same flow as Strava: connect once at
       # /api/wahoo/connect, tokens persist on the volume and auto-refresh.
       WAHOO_CLIENT_ID: ${WAHOO_CLIENT_ID:-}

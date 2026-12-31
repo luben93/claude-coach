@@ -87,6 +87,18 @@ dashboard, the coach's context and its chat tools all use it, and the REST
 activity endpoints answer 409. The page and `/api/health` (`strava_source`) show
 which source is in use.
 
+Strava refuses some server addresses as the callback. Then sign in on your own
+computer, which uses a `localhost` callback:
+
+```
+python3 scripts/strava_mcp_signin.py
+```
+
+It copies a value to the clipboard. Set it as `STRAVA_MCP_SIGNIN` on the server
+and restart. The value is a secret. The server imports it once; refreshed tokens
+in `/data/strava_mcp.json` take over from there. Give each server its own
+sign-in.
+
 - The ⚙︎ menu, or `PUT /api/debug/strava/source` with `{"source":"rest"}` or
   `"mcp"`, switches.
 - `GET /api/debug/strava/compare?limit=3` (both sign-ins needed) fetches the same
