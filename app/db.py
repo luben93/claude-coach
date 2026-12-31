@@ -22,6 +22,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     id TEXT PRIMARY KEY, day TEXT NOT NULL, body TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS workouts (
     id TEXT PRIMARY KEY COLLATE NOCASE, started REAL NOT NULL, body TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS analyses (
+    id TEXT PRIMARY KEY COLLATE NOCASE, due REAL, body TEXT NOT NULL, meta TEXT NOT NULL);
 """
 
 
@@ -71,3 +73,50 @@ def list_workouts(limit: int) -> list[dict[str, Any]]:
 def get_workout(workout_id: str) -> dict[str, Any] | None:
     rows = _run("SELECT body FROM workouts WHERE id = ?", (workout_id,))
     return json.loads(rows[0][0]) if rows else None
+
+
+def get_session(session_id: str) -> dict[str, Any] | None:
+    rows = _run("SELECT body FROM sessions WHERE id = ?", (session_id,))
+    return json.loads(rows[0][0]) if rows else None
+
+
+# --- analyses: `due` is when one is to run, NULL when nothing is queued --------
+def get_analysis(workout_id: str) -> tuple[dict[str, Any], dict[str, Any], float | None] | None:
+    rows = _run("SELECT body, meta, due FROM analyses WHERE id = ?", (workout_id,))
+    return (json.loads(rows[0][0]), json.loads(rows[0][1]), rows[0][2]) if rows else None
+
+
+def put_analysis(workout_id: str, body: dict[str, Any], meta: dict[str, Any],
+                 due: float | None) -> None:
+    _run("INSERT OR REPLACE INTO analyses (id, due, body, meta) VALUES (?, ?, ?, ?)",
+         (workout_id, due, json.dumps(body), json.dumps(meta)))
+
+
+def due_analysis(now: float) -> str | None:
+    rows = _run("SELECT id FROM analyses WHERE due <= ? ORDER BY due LIMIT 1", (now,))
+    return rows[0][0] if rows else None
+
+
+def requeue_interrupted_analyses() -> None:
+    """Run again what a restart cut off."""
+    for workout_id, body in _run("SELECT id, body FROM analyses WHERE due IS NULL"):
+        if json.loads(body)["status"] == "running":
+            _run("UPDATE analyses SET due = 0 WHERE id = ?", (workout_id,))
+
+
+def recent_analyses(limit: int) -> list[tuple[str, dict[str, Any]]]:
+    """(workout start, analysis) of the latest finished ones."""
+    rows = _run("SELECT w.body, a.body FROM analyses a JOIN workouts w ON w.id = a.id "
+                "ORDER BY w.started DESC LIMIT 20")
+    out = [(json.loads(w)["started_at"], json.loads(a)) for w, a in rows]
+    return [r for r in out if r[1]["status"] == "ready"][:limit]
+
+
+def session_done(session_id: str) -> bool:
+    return any(json.loads(r[0]).get("session_id") == session_id
+               for r in _run("SELECT body FROM workouts"))
+
+
+def has_newer_workout(workout_id: str) -> bool:
+    return bool(_run("SELECT 1 FROM workouts WHERE started > "
+                     "(SELECT started FROM workouts WHERE id = ?)", (workout_id,)))

@@ -11,7 +11,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field, field_validator
 
 Sport = Literal["run", "classic_ski", "ride"]
-Gear = Literal["double_poling", "kick_double_poling", "diagonal"]
+Gear = Literal["double_poling", "kick_double_poling", "diagonal", "herringbone", "glide"]
 MeasureType = Literal["distance", "time", "lap"]
 # int stays int in the JSON (140, not 140.0): the app decodes some as integers.
 Number = int | float
@@ -93,5 +93,7 @@ class Workout(BaseModel):
     laps: list[Lap]
     cues: list[Any]
     gears: dict[str, Number] | None = None
+    effort: int | None = Field(None, ge=1, le=10)
+    note: str | None = None
 
     _times = field_validator("started_at", "ended_at")(_iso)

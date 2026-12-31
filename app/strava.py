@@ -189,6 +189,7 @@ def _normalize(a: dict[str, Any]) -> dict[str, Any]:
         "name": a.get("name"),
         "sport_type": a.get("sport_type") or a.get("type"),
         "start_local": a.get("start_date_local"),
+        "start_utc": a.get("start_date"),
         "is_commute": a.get("commute", False),
         "activity_tags": [],  # REST doesn't expose the workout tags the MCP did
         "summary": {

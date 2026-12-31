@@ -28,6 +28,10 @@ if [ "${1:-}" = "" ]; then
   docker build -t "$IMAGE" "$HERE/.."
 fi
 
+echo "== unit tests =="
+docker run --rm --network none -e COACH_DATA_DIR=/tmp/data -v "$HERE:/srv/scripts:ro" -w /srv "$IMAGE" \
+  python -m unittest discover -s scripts -p 'test_*.py'
+
 pass=0; fail=0
 ok()  { echo "  PASS $1"; pass=$((pass+1)); }
 bad() { echo "  FAIL $1"; fail=$((fail+1)); }
@@ -86,6 +90,15 @@ cue() { # workout-id reason
   printf '{"workout_id":"%s","sport":"run","language":"en","verdict":"ease","reason":"%s","lap":{"index":1,"distance_m":1000,"moving_s":300,"stopped_s":0,"pace_s_km":300}}' "$1" "$2"
 }
 
+analysis_status() { # workout-id wanted-status seconds -> final JSON
+  local out="" i
+  for i in $(seq 1 "$3"); do
+    out=$(curl -s "$BASE/api/workouts/$1/analysis")
+    case "$out" in *"\"status\":\"$2\""*) break ;; esac
+    sleep 1
+  done
+  printf '%s' "$out"
+}
 wait_up() {
   for _ in $(seq 1 60); do
     curl -fsS "$BASE/api/health" >/dev/null 2>&1 && return 0
@@ -166,11 +179,19 @@ start -e CLAUDE_CODE_OAUTH_TOKEN=smoke-invalid -e ANTHROPIC_BASE_URL=http://127.
       -e CLAUDE_CODE_MAX_RETRIES=0
 send_and_wait hello
 has "Claude down -> failed turn" "$HISTORY" 'd["turn"]["status"] == "error" and d["turn"]["error"]'
+# a failed analysis: says so, leaves the plan and the chat alone
+W2=1C9D4E7A-2B3F-4A1C-8D5E-6F7A8B9C0D1E
+json POST /api/sessions '{"id":"keep-me","date":"2030-01-01","sport":"run","title":"Planned","steps":[]}' >/dev/null
+json PUT "/api/workouts/$W2" '{"sport":"run","started_at":"2026-03-10T17:00:00Z","ended_at":"2026-03-10T18:00:00Z","distance_m":10000,"moving_s":3500,"laps":[],"cues":[]}' >/dev/null
+check "POST analysis starts it" 200 "$(code -X POST "$BASE/api/workouts/$W2/analysis")"
+has "Claude down -> analysis failed" "$(analysis_status "$W2" failed 90)" 'd["status"] == "failed" and d["error"]'
+has "failed analysis keeps the plan" "$(curl -fsS "$BASE/api/sessions")" '[s["id"] for s in d["sessions"]] == ["keep-me"]'
 check "cue with Claude down -> 204" 204 "$(json_code POST /api/live/cue "$(cue w1 'hr high')")"
 check "server healthy after Claude failures" 200 "$(code "$BASE/api/health")"
 
 echo "== phase 3: slow fake coach — cues, resume / busy / restart paths =="
-start -v "$HERE/fake_coach.py:/srv/app/coach.py:ro"
+start -v "$HERE/fake_coach.py:/srv/app/coach.py:ro" \
+      -e COACH_ANALYSIS_DELAY=3 -e COACH_ANALYSIS_MAX_WAIT=12
 has "cue" "$(json POST /api/live/cue "$(cue w1 'hr high')")" 'd["text"] == "ease at 5:00/km"'
 check "slow model -> 204" 204 "$(json_code POST /api/live/cue "$(cue w1 slow)")"
 sleep 3
@@ -205,6 +226,38 @@ echo "$GONE" | grep -q '"type": *"gone"' && ok "stale turn after restart -> gone
 curl -fsS "$BASE/api/chat/history" | grep -q "stream test" && ok "history survives restart" || bad "history survives restart"
 
 has "sessions survive restart" "$(curl -fsS "$BASE/api/sessions")" 'len(d["sessions"]) == 1'
+
+echo "== analysis of uploaded workouts =="
+calls() { docker exec "$NAME" sh -c 'cat /data/analyze_calls 2>/dev/null | wc -l' | tr -d ' '; }
+A=5E2B8C1D-9F4A-4B7E-A3C2-1D6E8F0A2B4C
+AB='{"sport":"run","started_at":"2026-03-11T17:00:00Z","ended_at":"2026-03-11T17:30:00Z","distance_m":5000,"moving_s":1800,"laps":[],"cues":[],"effort":7,"note":"felt fine"}'
+check "workout without analysis -> 404" 404 "$(code "$BASE/api/workouts/$A/analysis")"
+curl -s -X PUT -H 'Content-Type: application/json' -H 'Accept-Language: sv' --data "$AB" "$BASE/api/workouts/$A" >/dev/null
+has "effort and note are kept" "$(curl -fsS "$BASE/api/workouts/$A")" \
+  'd["effort"] == 7 and d["note"] == "felt fine" and d["has_recording"] is False and d["analysis"]["status"] == "running"'
+has "made without asking, in the upload language" "$(analysis_status "$A" ready 40)" \
+  'd["status"] == "ready" and d["to_plan"] == "unplanned" and d["text"] == "effort 7 in Swedish" and d["next_session_id"] and d["spoken"]'
+has "the list shows it" "$(curl -fsS "$BASE/api/workouts")" \
+  '[w["analysis"]["headline"] for w in d["workouts"] if w["id"].upper() == "'"$A"'"] == ["5000 m done"]'
+has "a next session is planned" "$(curl -fsS "$BASE/api/sessions")" '"Next" in [s["title"] for s in d["sessions"]]'
+BEFORE=$(calls)
+json PUT "/api/workouts/$A" "$AB" >/dev/null
+sleep 6
+check "the same upload again does not rerun" "$BEFORE" "$(calls)"
+printf 'gps,1,60,10,100,2,5\n' | gzip >"$TMP/a.gz"
+curl -s -X PUT --data-binary "@$TMP/a.gz" "$BASE/api/workouts/$A/recording" >/dev/null
+json PUT "/api/workouts/$A" "${AB/felt fine/legs heavy}" >/dev/null
+sleep 10
+check "a recording and a new note together rerun it once" "$((BEFORE+1))" "$(calls)"
+json PUT "/api/workouts/$A" "${AB/felt fine/explode}" >/dev/null
+has "failure is reported and the old text stays" "$(analysis_status "$A" failed 30)" 'd["status"] == "failed" and d["headline"] == "5000 m done"'
+json PUT "/api/workouts/$A" "${AB/felt fine/linger}" >/dev/null
+curl -s -X POST "$BASE/api/workouts/$A/analysis" >/dev/null
+sleep 3
+docker restart "$NAME" >/dev/null
+wait_up
+has "a restart does not lose a running analysis" "$(analysis_status "$A" ready 40)" 'd["status"] == "ready"'
+check "analysis of an unknown workout -> 404" 404 "$(code -X POST "$BASE/api/workouts/00000000-0000-0000-0000-000000000000/analysis")"
 
 echo "== phase 4: Strava MCP against a fake Strava =="
 start -v "$HERE/fake_strava.py:/srv/fake_strava.py:ro" \

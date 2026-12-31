@@ -32,6 +32,8 @@ LAN-only by intent; no UI auth. Endpoints:
   POST /api/live/cue           -> one spoken line for a verdict, or 204
   PUT  /api/workouts/{id}      -> upload a workout (safe to repeat)
   PUT  /api/workouts/{id}/recording -> raw gzip recording
+  GET  /api/workouts/{id}/analysis  -> planned vs done, progress, technique (made on its own)
+  POST /api/workouts/{id}/analysis  -> make it again
   GET  /api/workouts[/{id}]    -> uploaded workouts
 """
 from __future__ import annotations
@@ -56,7 +58,7 @@ from fastapi.responses import (
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import chat, claude_cli, coach, config, db, live, routes, strava, strava_mcp, sync, wahoo
+from . import analysis, chat, claude_cli, coach, config, db, live, routes, strava, strava_mcp, sync, wahoo
 from .models import CueRequest, Session, Workout
 from .snapshot import read_snapshot
 
@@ -117,6 +119,7 @@ async def _startup() -> None:
     config.MEMORY_DIR.mkdir(parents=True, exist_ok=True)
     db.init()
     asyncio.create_task(sync.loop())
+    app.state.analysis = asyncio.create_task(analysis.worker())
     log.info("coach up — data=%s memory=%s", config.DATA_DIR, config.MEMORY_DIR)
     log.info("public url=%s", config.PUBLIC_BASE_URL)
     log.info("status — sdk=%s claude_auth=%s strava_configured=%s strava_connected=%s wahoo_configured=%s wahoo_connected=%s onboarded=%s",
@@ -133,6 +136,7 @@ async def _startup() -> None:
 
 @app.on_event("shutdown")
 async def _shutdown() -> None:
+    app.state.analysis.cancel()
     await live.shutdown()
 
 
@@ -594,12 +598,21 @@ def _workout_id(value: str) -> str:
     raise HTTPException(400, "workout id must be a UUID")
 
 
+async def _queue_analysis(workout_id: str, language: str | None = None) -> None:
+    try:
+        await asyncio.to_thread(analysis.schedule, workout_id, language)
+    except Exception:          # the upload itself succeeded
+        log.exception("could not queue the analysis of a workout")
+
+
 @app.put("/api/workouts/{workout_id}")
-async def put_workout(workout_id: str, workout: Workout) -> JSONResponse:
+async def put_workout(workout_id: str, workout: Workout, req: Request) -> JSONResponse:
     workout_id = _workout_id(workout_id)
     saved = await asyncio.to_thread(
         db.save_workout, workout_id, workout.model_dump(exclude_none=True))
     live.close(workout_id)
+    language = req.headers.get("accept-language", "").strip().lower()[:2]
+    await _queue_analysis(workout_id, language if language in ("sv", "en") else None)
     return JSONResponse(saved)
 
 
@@ -622,12 +635,22 @@ async def put_recording(workout_id: str, req: Request) -> JSONResponse:
         part.replace(path)  # a retry or a broken upload never leaves half a file
     finally:
         part.unlink(missing_ok=True)
+    await _queue_analysis(workout_id)
     return JSONResponse({"ok": True, "bytes": size})
+
+
+def _with_analysis(workout: dict) -> dict:
+    """The workout as listed: whether its recording is here, and its analysis in short."""
+    row = db.get_analysis(workout["id"])
+    return {**workout,
+            "has_recording": analysis.recording_path(workout["id"]).exists(),
+            "analysis": {k: row[0][k] for k in ("status", "headline", "to_plan")} if row else None}
 
 
 @app.get("/api/workouts")
 def get_workouts(limit: int = 20) -> JSONResponse:
-    return JSONResponse({"workouts": db.list_workouts(max(1, min(limit, 200)))})
+    workouts = db.list_workouts(max(1, min(limit, 200)))
+    return JSONResponse({"workouts": [_with_analysis(w) for w in workouts]})
 
 
 @app.get("/api/workouts/{workout_id}")
@@ -635,7 +658,24 @@ def get_workout(workout_id: str) -> JSONResponse:
     workout = db.get_workout(_workout_id(workout_id))
     if workout is None:
         return JSONResponse({"error": "not found"}, status_code=404)
-    return JSONResponse(workout)
+    return JSONResponse(_with_analysis(workout))
+
+
+@app.get("/api/workouts/{workout_id}/analysis")
+def get_analysis(workout_id: str) -> JSONResponse:
+    row = db.get_analysis(_workout_id(workout_id))
+    if row is None:
+        return JSONResponse({"error": "not found"}, status_code=404)
+    return JSONResponse(row[0])
+
+
+@app.post("/api/workouts/{workout_id}/analysis")
+async def post_analysis(workout_id: str) -> JSONResponse:
+    workout_id = _workout_id(workout_id)
+    if db.get_workout(workout_id) is None:
+        return JSONResponse({"error": "not found"}, status_code=404)
+    await asyncio.to_thread(analysis.schedule, workout_id, None, now=True)
+    return JSONResponse({"status": "running"})
 
 
 def _sse(obj: dict) -> str:
