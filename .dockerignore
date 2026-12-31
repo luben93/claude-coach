@@ -10,3 +10,4 @@ venv/
 .git/
 .DS_Store
 README.md
+mobile/
