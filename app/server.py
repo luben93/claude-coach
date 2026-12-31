@@ -639,6 +639,15 @@ async def put_recording(workout_id: str, req: Request) -> JSONResponse:
     return JSONResponse({"ok": True, "bytes": size})
 
 
+@app.get("/api/workouts/{workout_id}/recording")
+def get_recording(workout_id: str) -> Response:
+    """The raw recording as the phone sent it."""
+    path = analysis.recording_path(_workout_id(workout_id))
+    if not path.exists():
+        return JSONResponse({"error": "not found"}, status_code=404)
+    return FileResponse(path, media_type="application/gzip", filename=path.name)
+
+
 def _with_analysis(workout: dict) -> dict:
     """The workout as listed: whether its recording is here, and its analysis in short."""
     row = db.get_analysis(workout["id"])

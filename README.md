@@ -57,6 +57,7 @@ reads them, coaches them in your headphones and uploads what you did.
 | `GET /api/sessions?from=&to=`, `POST /api/sessions` | planned sessions; the same `id` replaces one |
 | `POST /api/live/cue` | a verdict and a lap in, one spoken line out; 204 if there is none within 5 s |
 | `PUT /api/workouts/{id}`, `PUT /api/workouts/{id}/recording` | upload (the phone makes the UUID, so retrying is safe) and the raw gzip recording |
+| `GET /api/workouts/{id}/recording` | the raw gzip recording back, 404 when the phone has not sent it |
 | `GET /api/workouts?limit=`, `GET /api/workouts/{id}` | uploaded workouts |
 
 Times are ISO 8601, distances metres, durations seconds, pace seconds per km,
