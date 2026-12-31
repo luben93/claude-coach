@@ -1,0 +1,7 @@
+.gradle/
+.kotlin/
+build/
+local.properties
+xcuserdata/
+DerivedData/
+iosApp/Signing.local.xcconfig
